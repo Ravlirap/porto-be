@@ -1,21 +1,79 @@
 const pool = require("../config/db");
 
+// ─── GET /api/projects ────────────────────────────────────────────────────────
+//
+// Query params:
+//   page    : halaman sekarang (default 1)
+//   limit   : jumlah data per halaman (default 9, max 50)
+//   status  : filter by status ("active" | "archived" | "in_progress")
+//   search  : filter by title (ILIKE)
+//
+// Response:
+//   { data, meta: { page, limit, totalData, totalPages, hasNextPage, hasPrevPage } }
+
 const getProjects = async (req, res) => {
   try {
-    const result = await pool.query(
-      "SELECT * FROM projects ORDER BY id ASC"
+    const page   = Math.max(1, parseInt(req.query.page)  || 1);
+    const limit  = Math.min(50, Math.max(1, parseInt(req.query.limit) || 9));
+    const offset = (page - 1) * limit;
+
+    const { status, search } = req.query;
+
+    // ── Build WHERE clause dinamis ──
+    const conditions = [];
+    const params     = [];
+
+    if (status && ["active", "archived", "in_progress"].includes(status)) {
+      params.push(status);
+      conditions.push(`status = $${params.length}`);
+    }
+
+    if (search && search.trim() !== "") {
+      params.push(`%${search.trim()}%`);
+      conditions.push(`title ILIKE $${params.length}`);
+    }
+
+    const whereClause = conditions.length > 0
+      ? `WHERE ${conditions.join(" AND ")}`
+      : "";
+
+    // ── Count total (untuk kalkulasi totalPages) ──
+    const countResult = await pool.query(
+      `SELECT COUNT(*) FROM projects ${whereClause}`,
+      params,
+    );
+    const totalData  = parseInt(countResult.rows[0].count);
+    const totalPages = Math.ceil(totalData / limit);
+
+    // ── Fetch data dengan LIMIT + OFFSET ──
+    const dataParams = [...params, limit, offset];
+    const dataResult = await pool.query(
+      `SELECT
+         id, title, tag, description, tech_stack,
+         github_url, status, stars, created_at
+       FROM projects
+       ${whereClause}
+       ORDER BY created_at DESC
+       LIMIT $${dataParams.length - 1}
+       OFFSET $${dataParams.length}`,
+      dataParams,
     );
 
-    res.status(200).json(result.rows);
-  } catch (error) {
-    console.error(error);
-
-    res.status(500).json({
-      message: "Internal Server Error",
+    res.status(200).json({
+      data: dataResult.rows,
+      meta: {
+        page,
+        limit,
+        totalData,
+        totalPages,
+        hasNextPage: page < totalPages,
+        hasPrevPage: page > 1,
+      },
     });
+  } catch (error) {
+    console.error("getProjects error:", error);
+    res.status(500).json({ message: "Internal Server Error" });
   }
 };
 
-module.exports = {
-  getProjects,
-};
+module.exports = { getProjects };
