@@ -1,14 +1,20 @@
 const pool = require("../config/db");
 
-// ─── 1. MEKANISME CACHE LOKAL (MEMORI NODE.JS) ───
+// ─── 1. MEKANISME CACHE LOKAL (MEMORI NODE.JS) ───────────────────────────────
 // Menyimpan data statistik di RAM server agar tidak menyentuh database terus-menerus
-let statsCache = null;
+let statsCache      = null;
 let cacheExpiration = 0;
 const CACHE_DURATION = 5 * 60 * 1000; // Cache valid selama 5 menit
 
+// Helper: invalidasi cache (dipanggil jika ada operasi tulis di masa depan)
+const invalidateStatsCache = () => {
+  statsCache      = null;
+  cacheExpiration = 0;
+};
+
 // ─────────────────────────────────────────────────────────────
 //  GET /api/admin/stats
-//  TARGET PERFORMA: < 10ms setelah request pertama
+//  TARGET PERFORMA: < 10ms setelah request pertama (cache hit)
 // ─────────────────────────────────────────────────────────────
 const getStats = async (req, res) => {
   try {
@@ -19,47 +25,50 @@ const getStats = async (req, res) => {
       return res.status(200).json(statsCache);
     }
 
-    // [OPTIMASI]: Menggunakan sub-query berbasis indeks rentang waktu untuk FILTER tanggal
-    // Ini menghentikan PostgreSQL agar tidak menyisir seluruh 1 juta baris data dari awal
-    const result = await pool.query(`
-      WITH stats_summary AS (
-        SELECT
-          COUNT(*)                                         AS total,
-          COUNT(*) FILTER (WHERE is_active = TRUE)         AS active,
-          COUNT(*) FILTER (WHERE is_active = FALSE)        AS inactive,
-          COUNT(*) FILTER (WHERE role = 'admin')           AS admins,
-          COUNT(*) FILTER (WHERE role = 'editor')          AS editors,
-          COUNT(*) FILTER (WHERE role = 'user')            AS regular_users
-        FROM users
-      ),
-      recent_stats AS (
-        SELECT
-          COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '7 days')  AS new_this_week,
-          COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '30 days') AS new_this_month
-        FROM users
-        WHERE created_at >= NOW() - INTERVAL '30 days' -- Memicu index scan pada created_at
-      )
-      SELECT * FROM stats_summary, recent_stats
-    `);
+    // [OPTIMASI]: Jalankan query stats_summary + monthly SECARA PARALEL dengan Promise.all
+    // Sebelumnya: 2 query dijalankan berurutan (menunggu query 1 selesai sebelum query 2 mulai)
+    // Sesudah   : 2 query berjalan BERSAMAAN di koneksi berbeda dari pool → total waktu
+    //             = max(t_query1, t_query2) bukan t_query1 + t_query2
+    const [statsResult, monthlyResult] = await Promise.all([
+      pool.query(`
+        WITH stats_summary AS (
+          SELECT
+            COUNT(*)                                         AS total,
+            COUNT(*) FILTER (WHERE is_active = TRUE)         AS active,
+            COUNT(*) FILTER (WHERE is_active = FALSE)        AS inactive,
+            COUNT(*) FILTER (WHERE role = 'admin')           AS admins,
+            COUNT(*) FILTER (WHERE role = 'editor')          AS editors,
+            COUNT(*) FILTER (WHERE role = 'user')            AS regular_users
+          FROM users
+        ),
+        recent_stats AS (
+          SELECT
+            COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '7 days')  AS new_this_week,
+            COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '30 days') AS new_this_month
+          FROM users
+          WHERE created_at >= NOW() - INTERVAL '30 days'
+        )
+        SELECT * FROM stats_summary, recent_stats
+      `),
 
-    // [OPTIMASI]: Query grafik bulanan memanfaatkan subset data 12 bulan terakhir secara eksplisit
-    const monthlyResult = await pool.query(`
-      SELECT
-        TO_CHAR(month_date, 'Mon YYYY') AS month,
-        month_date,
-        COUNT(*)                        AS count
-      FROM (
-        SELECT DATE_TRUNC('month', created_at) AS month_date 
-        FROM users 
-        WHERE created_at >= NOW() - INTERVAL '12 months' -- Teroptimasi indeks
-      ) sub
-      GROUP BY month_date
-      ORDER BY month_date ASC
-    `);
+      pool.query(`
+        SELECT
+          TO_CHAR(month_date, 'Mon YYYY') AS month,
+          month_date,
+          COUNT(*)                        AS count
+        FROM (
+          SELECT DATE_TRUNC('month', created_at) AS month_date
+          FROM users
+          WHERE created_at >= NOW() - INTERVAL '12 months'
+        ) sub
+        GROUP BY month_date
+        ORDER BY month_date ASC
+      `),
+    ]);
 
-    // Simpan hasil komputasi berat ke dalam memori
+    // Simpan hasil ke cache
     statsCache = {
-      stats:   result.rows[0],
+      stats:   statsResult.rows[0],
       monthly: monthlyResult.rows,
     };
     cacheExpiration = now + CACHE_DURATION;
@@ -85,7 +94,7 @@ const getUsers = async (req, res) => {
     const conditions = [];
     const params     = [];
 
-    if (role && ["admin","editor","user"].includes(role)) {
+    if (role && ["admin", "editor", "user"].includes(role)) {
       params.push(role);
       conditions.push(`role = $${params.length}`);
     }
@@ -97,8 +106,9 @@ const getUsers = async (req, res) => {
 
     if (search && search.trim() !== "") {
       // [OPTIMASI]: Hindari LOWER(column) LIKE karena merusak fungsionalitas B-Tree index standar.
-      // Cukup bersihkan string input di Node.js, dan gunakan ILIKE langsung pada kolom.
-      params.push(`%${search.trim().toLowerCase()}%`);
+      // Gunakan ILIKE langsung pada kolom — PostgreSQL akan memanfaatkan pg_trgm GIN index
+      // jika tersedia (lihat migration: CREATE INDEX … USING GIN (name gin_trgm_ops)).
+      params.push(`%${search.trim()}%`);
       const pIdx = params.length;
       conditions.push(`(name ILIKE $${pIdx} OR email ILIKE $${pIdx})`);
     }
@@ -107,40 +117,61 @@ const getUsers = async (req, res) => {
       ? `WHERE ${conditions.join(" AND ")}`
       : "";
 
-    // ── COUNT OPTIMIZATION ──
+    // [OPTIMASI]: Gabungkan COUNT + SELECT dalam 1 query menggunakan window function
+    // untuk kasus yang ada filter (search/role/is_active).
+    // Untuk kasus tanpa filter, gunakan estimasi pg_class (< 1ms) → tetap dipertahankan.
     let totalData;
+    let data;
+
     if (conditions.length === 0) {
-      // Menggunakan estimasi metadata internal PostgreSQL untuk 1 juta data (< 1ms)
-      const estResult = await pool.query(`
-        SELECT reltuples::BIGINT AS count
-        FROM pg_class
-        WHERE relname = 'users'
-      `);
+      // ── TANPA FILTER: 1 query estimasi + 1 query data (paralel) ──
+      const [estResult, dataResult] = await Promise.all([
+        // Estimasi metadata internal PostgreSQL untuk 1 juta data (< 1ms)
+        pool.query(`
+          SELECT reltuples::BIGINT AS count
+          FROM pg_class
+          WHERE relname = 'users'
+        `),
+        pool.query(
+          `SELECT id, name, email, role, is_active, avatar_url, created_at
+           FROM users
+           ORDER BY created_at DESC
+           LIMIT  $1
+           OFFSET $2`,
+          [limit, offset]
+        ),
+      ]);
+
       totalData = parseInt(estResult.rows[0]?.count || 0);
+      data      = dataResult.rows;
+
     } else {
-      const countResult = await pool.query(
-        `SELECT COUNT(*) FROM users ${whereClause}`, params
+      // ── ADA FILTER: 1 query dengan window function (hemat 1 round-trip DB) ──
+      const dataParams = [...params, limit, offset];
+      const dataResult = await pool.query(
+        `SELECT
+           id, name, email, role, is_active, avatar_url, created_at,
+           COUNT(*) OVER() AS total_count
+         FROM users
+         ${whereClause}
+         ORDER BY created_at DESC
+         LIMIT  $${dataParams.length - 1}
+         OFFSET $${dataParams.length}`,
+        dataParams,
       );
-      totalData = parseInt(countResult.rows[0].count);
+
+      totalData = dataResult.rows.length > 0
+        ? parseInt(dataResult.rows[0].total_count)
+        : 0;
+
+      // Hapus kolom internal total_count sebelum dikirim ke klien
+      data = dataResult.rows.map(({ total_count, ...rest }) => rest);
     }
 
     const totalPages = Math.ceil(totalData / limit);
 
-    // ── FETCH DATA WITH ACCELERATED INDEX SCAN ──
-    const dataParams = [...params, limit, offset];
-    
-    // [OPTIMASI FIX]: Memperbaiki urutan indeks parameter array pada LIMIT dan OFFSET ($length - 1 & $length)
-    const dataResult = await pool.query(`
-      SELECT id, name, email, role, is_active, avatar_url, created_at
-      FROM users
-      ${whereClause}
-      ORDER BY created_at DESC
-      LIMIT  $${dataParams.length - 1}
-      OFFSET $${dataParams.length}
-    `, dataParams);
-
     res.status(200).json({
-      data: dataResult.rows,
+      data,
       meta: {
         page,
         limit,
@@ -156,4 +187,4 @@ const getUsers = async (req, res) => {
   }
 };
 
-module.exports = { getStats, getUsers };
+module.exports = { getStats, getUsers, invalidateStatsCache };

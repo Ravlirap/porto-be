@@ -3,7 +3,7 @@ const bcrypt = require("bcryptjs");
 const jwt    = require("jsonwebtoken");
 const pool   = require("../config/db");
 
-const JWT_SECRET  = process.env.JWT_SECRET || "portfolio_secret_dev_change_in_prod";
+const JWT_SECRET  = process.env.JWT_SECRET  || "portfolio_secret_dev_change_in_prod";
 const JWT_EXPIRES = process.env.JWT_EXPIRES || "7d";
 
 // ── Helper: buat JWT token ───────────────────────────────────
@@ -39,17 +39,22 @@ const register = async (req, res) => {
     if (password.length < 6)
       return res.status(400).json({ message: "Password minimal 6 karakter." });
 
-    // Cek email sudah terdaftar
-    const existing = await pool.query(
-      "SELECT id FROM users WHERE email = $1", [email.toLowerCase()]
-    );
+    // [OPTIMASI]: Hash password + cek duplikat email dilakukan paralel dengan Promise.all
+    // bcrypt.hash berjalan di thread pool libuv (non-blocking), jadi aman dijalankan
+    // bersamaan dengan query DB tanpa saling menunggu.
+    const [hashed, existing] = await Promise.all([
+      bcrypt.hash(password, 10),
+      pool.query(
+        // Hanya ambil 1 kolom (id) — paling murah untuk cek eksistensi
+        "SELECT id FROM users WHERE email = $1 LIMIT 1",
+        [email.toLowerCase().trim()]
+      ),
+    ]);
+
     if (existing.rows.length > 0)
       return res.status(409).json({ message: "Email sudah terdaftar." });
 
-    // Hash password
-    const hashed = await bcrypt.hash(password, 10);
-
-    // Insert user baru (role default: 'user')
+    // Insert + langsung RETURNING data yang dibutuhkan (hindari query SELECT tambahan)
     const result = await pool.query(
       `INSERT INTO users (name, email, password, role)
        VALUES ($1, $2, $3, 'user')
@@ -77,9 +82,16 @@ const login = async (req, res) => {
     if (!email || !password)
       return res.status(400).json({ message: "Email dan password wajib diisi." });
 
-    // Cari user
+    // [OPTIMASI]: Hanya ambil kolom yang benar-benar dibutuhkan.
+    // SELECT * mengambil semua kolom termasuk avatar_url (TEXT panjang) dan kolom
+    // lain yang tidak diperlukan untuk proses login → lebih banyak data dikirim
+    // dari DB ke Node, lebih lambat parsing.
     const result = await pool.query(
-      "SELECT * FROM users WHERE email = $1", [email.toLowerCase().trim()]
+      `SELECT id, name, email, role, is_active, avatar_url, created_at, password
+       FROM users
+       WHERE email = $1
+       LIMIT 1`,
+      [email.toLowerCase().trim()]
     );
     const user = result.rows[0];
 
@@ -107,8 +119,13 @@ const login = async (req, res) => {
 // ─────────────────────────────────────────────────────────────
 const me = async (req, res) => {
   try {
+    // [OPTIMASI]: Lookup by id (primary key — sudah B-Tree index otomatis di PG)
+    // LIMIT 1 memberi sinyal ke planner untuk stop setelah menemukan 1 baris.
     const result = await pool.query(
-      "SELECT id, name, email, role, is_active, avatar_url, created_at FROM users WHERE id = $1",
+      `SELECT id, name, email, role, is_active, avatar_url, created_at
+       FROM users
+       WHERE id = $1
+       LIMIT 1`,
       [req.user.id]
     );
     if (!result.rows[0])
