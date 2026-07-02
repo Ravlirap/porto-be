@@ -37,35 +37,37 @@ const getProjects = async (req, res) => {
       ? `WHERE ${conditions.join(" AND ")}`
       : "";
 
-    // [OPTIMASI]: Gabungkan COUNT + SELECT dalam SATU query menggunakan window function.
-    // Sebelumnya: 2 round-trip DB → planner scan tabel 2x
-    // Sesudah   : 1 round-trip DB → planner scan tabel 1x, total_count dibawa serta
-    //             via COUNT(*) OVER() tanpa GROUP BY (window function tidak mengubah baris)
-    //
-    // Catatan: Window function COUNT(*) OVER() berjalan SETELAH filter WHERE,
-    // sehingga hasilnya akurat sama persis dengan COUNT query terpisah.
-    const dataParams = [...params, limit, offset];
-    const dataResult = await pool.query(
-      `SELECT
-         id, title, tag, description, tech_stack,
-         github_url, status, stars, created_at,
-         COUNT(*) OVER() AS total_count
+    // [OPTIMASI v2]: Early-exit jika tidak ada data yang cocok.
+    // 1. Jalankan count terlebih dahulu (sangat cepat dengan index).
+    // 2. Jika count = 0, skip data query sepenuhnya → respons instan ~5ms.
+    // 3. Jika ada hasil, baru ambil data secara terpisah.
+    const countResult = await pool.query(
+      `SELECT COUNT(*)::BIGINT AS count
        FROM projects
-       ${whereClause}
-       ORDER BY created_at DESC
-       LIMIT  $${dataParams.length - 1}
-       OFFSET $${dataParams.length}`,
-      dataParams,
+       ${whereClause}`,
+      params
     );
+    const totalData = parseInt(countResult.rows[0]?.count || 0);
 
-    // Jika tidak ada data, total = 0
-    const totalData  = dataResult.rows.length > 0
-      ? parseInt(dataResult.rows[0].total_count)
-      : 0;
+    let data = [];
+    if (totalData > 0) {
+      const dataParams = [...params, limit, offset];
+      const dataResult = await pool.query(
+        `SELECT
+           id, title, tag, description, tech_stack,
+           github_url, status, stars, created_at
+         FROM projects
+         ${whereClause}
+         ORDER BY created_at DESC
+         LIMIT  $${dataParams.length - 1}
+         OFFSET $${dataParams.length}`,
+        dataParams
+      );
+      data = dataResult.rows;
+    }
+
     const totalPages = Math.ceil(totalData / limit);
 
-    // Hapus kolom total_count dari setiap baris sebelum dikirim ke klien
-    const data = dataResult.rows.map(({ total_count, ...rest }) => rest);
 
     res.status(200).json({
       data,

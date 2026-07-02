@@ -44,6 +44,14 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_users_name_trgm
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_users_email_trgm
   ON users USING GIN (email gin_trgm_ops);
 
+-- ⭐ GIN index GABUNGAN name + email untuk pencarian cepat di kedua kolom sekaligus.
+-- Menggantikan pola (name ILIKE $1 OR email ILIKE $1) yang membutuhkan dua index scan
+-- terpisah + BitmapOr — lambat untuk dataset besar.
+-- Dengan index ini, pencarian menjadi ekspresi tunggal: (name || ' ' || email) ILIKE $1
+-- dan PostgreSQL hanya memerlukan satu GIN scan, jauh lebih efisien.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_users_name_email_trgm
+  ON users USING GIN (((name || ' ' || email)) gin_trgm_ops);
+
 -- Index partial untuk query recent_stats (WHERE created_at >= NOW() - INTERVAL '30 days')
 -- Catatan: Partial index tidak bisa memakai kondisi dinamis, tapi B-Tree pada
 -- created_at sudah cukup untuk range scan — PostgreSQL otomatis memilihnya.

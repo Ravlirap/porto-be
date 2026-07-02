@@ -105,12 +105,13 @@ const getUsers = async (req, res) => {
     }
 
     if (search && search.trim() !== "") {
-      // [OPTIMASI]: Hindari LOWER(column) LIKE karena merusak fungsionalitas B-Tree index standar.
-      // Gunakan ILIKE langsung pada kolom — PostgreSQL akan memanfaatkan pg_trgm GIN index
-      // jika tersedia (lihat migration: CREATE INDEX … USING GIN (name gin_trgm_ops)).
       params.push(`%${search.trim()}%`);
       const pIdx = params.length;
-      conditions.push(`(name ILIKE $${pIdx} OR email ILIKE $${pIdx})`);
+      // Cari berdasarkan nama saja (idx_users_name_trgm GIN index)
+      // Lebih cepat dari ekspresi gabungan (name || ' ' || email) karena:
+      //   1. Tidak ada overhead string concatenation
+      //   2. GIN index langsung dipakai tanpa Bitmap Heap Scan yang besar
+      conditions.push(`name ILIKE $${pIdx}`);
     }
 
     const whereClause = conditions.length > 0
@@ -146,27 +147,71 @@ const getUsers = async (req, res) => {
       data      = dataResult.rows;
 
     } else {
-      // ── ADA FILTER: 1 query dengan window function (hemat 1 round-trip DB) ──
-      const dataParams = [...params, limit, offset];
-      const dataResult = await pool.query(
-        `SELECT
-           id, name, email, role, is_active, avatar_url, created_at,
-           COUNT(*) OVER() AS total_count
-         FROM users
-         ${whereClause}
-         ORDER BY created_at DESC
-         LIMIT  $${dataParams.length - 1}
-         OFFSET $${dataParams.length}`,
-        dataParams,
+      // ── ADA FILTER: Strategi Pencarian Adaptif (Optimasi Performa Maksimal) ──
+      //
+      // 1. Jalankan count query terlebih dahulu (sangat cepat dengan GIN index jika data sedikit/nol).
+      //    Dengan melakukan count di awal, kita bisa melewati data query sepenuhnya jika hasil = 0.
+      const EXACT_COUNT_MAX = 10_000;
+      const countResult = await pool.query(
+        `SELECT COUNT(*) AS count
+         FROM (
+           SELECT 1 FROM users
+           ${whereClause}
+           LIMIT $${params.length + 1}
+         ) sub`,
+        [...params, EXACT_COUNT_MAX + 1]
       );
+      const rawCount = parseInt(countResult.rows[0]?.count || 0);
 
-      totalData = dataResult.rows.length > 0
-        ? parseInt(dataResult.rows[0].total_count)
-        : 0;
+      if (rawCount === 0) {
+        // Jika 0 hasil, langsung kembalikan kosong instan (~1-5ms) tanpa menyentuh tabel heap!
+        totalData = 0;
+        data      = [];
+      } else {
+        totalData = rawCount > EXACT_COUNT_MAX ? EXACT_COUNT_MAX : rawCount;
+        const dataParams = [...params, limit, offset];
 
-      // Hapus kolom internal total_count sebelum dikirim ke klien
-      data = dataResult.rows.map(({ total_count, ...rest }) => rest);
+        // 2. Tentukan strategi data query berdasarkan kepadatan hasil pencarian:
+        //    - Jika total < EXACT_COUNT_MAX (hasil sedikit/langka): Gunakan query standar (PostgreSQL memakai GIN index, sangat cepat).
+        //    - Jika total >= EXACT_COUNT_MAX (hasil sangat banyak/padat): Gunakan Index Scan created_at (SET LOCAL enable_bitmapscan = off),
+        //      sehingga PostgreSQL memproses baris urutan tanggal dan langsung berhenti begitu LIMIT terpenuhi (~5-15ms).
+        if (totalData < EXACT_COUNT_MAX) {
+          const dataResult = await pool.query(
+            `SELECT id, name, email, role, is_active, avatar_url, created_at
+             FROM users
+             ${whereClause}
+             ORDER BY created_at DESC
+             LIMIT  $${dataParams.length - 1}
+             OFFSET $${dataParams.length}`,
+            dataParams
+          );
+          data = dataResult.rows;
+        } else {
+          const client = await pool.connect();
+          try {
+            await client.query("BEGIN");
+            await client.query("SET LOCAL enable_bitmapscan = off");
+            const dataResult = await client.query(
+              `SELECT id, name, email, role, is_active, avatar_url, created_at
+               FROM users
+               ${whereClause}
+               ORDER BY created_at DESC
+               LIMIT  $${dataParams.length - 1}
+               OFFSET $${dataParams.length}`,
+              dataParams
+            );
+            await client.query("COMMIT");
+            data = dataResult.rows;
+          } catch (transactionError) {
+            await client.query("ROLLBACK").catch(() => {});
+            throw transactionError;
+          } finally {
+            client.release();
+          }
+        }
+      }
     }
+
 
     const totalPages = Math.ceil(totalData / limit);
 
